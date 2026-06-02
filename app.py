@@ -4,64 +4,99 @@ from flask import Flask, render_template, request
 from web3 import Web3
 from eth_utils import keccak
 
+# -------------------------------
+# Event signature hashing
+# -------------------------------
 def get_event_signature_hash(event_signature: str):
     return keccak(text=event_signature).hex()
 
-# --- Configuration ---
 DEPOSITED_SIG = get_event_signature_hash("Deposited(address,uint256)")
 WITHDRAWN_SIG = get_event_signature_hash("Withdrawn(address,uint256)")
 
+# -------------------------------
 # Connect to Ganache
+# -------------------------------
 ganache_url = "http://127.0.0.1:7545"
 w3 = Web3(Web3.HTTPProvider(ganache_url))
 
-# Basic connection check
 if not w3.is_connected():
-    print("❌ ERROR: Could not connect to Ganache. Ensure Ganache is running on port 7545.")
+    print("❌ ERROR: Cannot connect to Ganache. Start Ganache on port 7545.")
     exit()
 
-# --- Path & Flask Setup ---
-# This forces Flask to look at the exact folder where this app.py file lives
+# -------------------------------
+# Setup paths
+# -------------------------------
 base_dir = os.path.dirname(os.path.abspath(__file__))
-template_dir = os.path.join(base_dir, 'templates')
+template_dir = os.path.join(base_dir, "templates")
 
-# DEBUG LOGS: These will print in your terminal so we can see the truth!
-print("-" * 30)
-print(f"DEBUG: Looking for templates in: {template_dir}")
+print("-" * 40)
+print(f"DEBUG: Template path: {template_dir}")
 if os.path.exists(template_dir):
-    print(f"DEBUG: Files found inside templates folder: {os.listdir(template_dir)}")
+    print("DEBUG files:", os.listdir(template_dir))
 else:
-    print("DEBUG: ❌ FOLDER NOT FOUND: The 'templates' folder is missing from this path!")
-print("-" * 30)
+    print("❌ Templates folder not found!")
+print("-" * 40)
 
+# Flask app
 app = Flask(__name__, template_folder=template_dir)
 
-# Load ABI and contract address using absolute paths
+# -------------------------------
+# Load ABI + Contract safely
+# -------------------------------
 try:
-    with open(os.path.join(base_dir, "abi.json")) as f:
+    abi_path = os.path.join(base_dir, "abi.json")
+    address_path = os.path.join(base_dir, "contract_address.txt")
+
+    with open(abi_path) as f:
         abi = json.load(f)
 
-    with open(os.path.join(base_dir, "contract_address.txt")) as f:
+    with open(address_path) as f:
         contract_address = f.read().strip()
-    
+
+    if not contract_address:
+        print("❌ Contract address is empty. Run deploy.py again.")
+        exit()
+
+    contract_address = Web3.to_checksum_address(contract_address)
+
     contract = w3.eth.contract(address=contract_address, abi=abi)
+
 except FileNotFoundError:
-    print("❌ ERROR: abi.json or contract_address.txt not found. Run deploy.py first!")
+    print("❌ ABI or contract_address.txt missing. Run deploy.py first.")
     exit()
 
-default_account = w3.eth.accounts[0]  # Using the first Ganache account
+# -------------------------------
+# Default account
+# -------------------------------
+if len(w3.eth.accounts) == 0:
+    print("❌ No Ganache accounts found.")
+    exit()
 
+default_account = w3.eth.accounts[0]
+
+# -------------------------------
+# ROUTE
+# -------------------------------
 @app.route("/", methods=["GET", "POST"])
 def index():
     message = ""
-    # Fetch current balance
-    balance_wei = contract.functions.getBalance().call({'from': default_account})
-    balance = w3.from_wei(balance_wei, 'ether')
 
-    # Handle deposit or withdrawal
+    try:
+        # Get balance
+        balance_wei = contract.functions.getBalance().call({
+            "from": default_account
+        })
+        balance = w3.from_wei(balance_wei, "ether")
+
+    except Exception as e:
+        return f"❌ Contract call failed: {str(e)}"
+
+    # ---------------------------
+    # Handle transactions
+    # ---------------------------
     if request.method == "POST":
-        action = request.form["action"]
-        amount_eth = float(request.form["amount"])
+        action = request.form.get("action")
+        amount_eth = float(request.form.get("amount"))
         amount_wei = w3.to_wei(amount_eth, "ether")
 
         try:
@@ -78,27 +113,36 @@ def index():
                     "from": default_account
                 })
                 w3.eth.wait_for_transaction_receipt(tx_hash)
-                message = f"✅ Withdrew {amount_eth} ETH"
-            
-            # Update balance after transaction
-            balance_wei = contract.functions.getBalance().call({'from': default_account})
-            balance = w3.from_wei(balance_wei, 'ether')
-            
-        except Exception as e:
-            message = f"❌ Error: {str(e)}"
+                message = f"✅ Withdrawn {amount_eth} ETH"
 
-    # Fetch and decode logs for transaction history
+        except Exception as e:
+            message = f"❌ Transaction Error: {str(e)}"
+
+        # refresh balance
+        try:
+            balance_wei = contract.functions.getBalance().call({
+                "from": default_account
+            })
+            balance = w3.from_wei(balance_wei, "ether")
+        except Exception as e:
+            message = f"❌ Balance update failed: {str(e)}"
+
+    # -------------------------------
+    # Transaction history logs
+    # -------------------------------
     tx_log = []
+
     try:
-        raw_logs = w3.eth.get_logs({
+        logs = w3.eth.get_logs({
             "fromBlock": 0,
             "toBlock": "latest",
             "address": contract_address
         })
 
-        for log in raw_logs:
+        for log in logs:
             try:
-                topic0 = log['topics'][0].hex()
+                topic0 = log["topics"][0].hex()
+
                 if topic0 == DEPOSITED_SIG:
                     event = contract.events.Deposited().process_log(log)
                     tx_type = "Deposit"
@@ -106,13 +150,13 @@ def index():
                     event = contract.events.Withdrawn().process_log(log)
                     tx_type = "Withdraw"
                 else:
-                    continue 
+                    continue
 
-                user = event['args']['user']
-                amount = w3.from_wei(event['args']['amount'], 'ether')
-                tx_hash_short = event['transactionHash'].hex()[:10] + "..."
+                user = event["args"]["user"]
+                amount = w3.from_wei(event["args"]["amount"], "ether")
+                tx_hash_short = event["transactionHash"].hex()[:10] + "..."
 
-                if user == default_account:
+                if user.lower() == default_account.lower():
                     tx_log.append({
                         "type": tx_type,
                         "amount": amount,
@@ -120,14 +164,25 @@ def index():
                     })
 
             except Exception as e:
-                print("Error decoding log:", e)
+                print("Log decode error:", e)
 
-        tx_log = tx_log[::-1] # Show newest transactions first
+        tx_log.reverse()
 
     except Exception as e:
-        print("⚠️ Error fetching transaction history:", e)
+        print("⚠️ Log fetch error:", e)
 
-    return render_template("index.html", balance=balance, message=message, tx_log=tx_log)
+    # -------------------------------
+    # Render page
+    # -------------------------------
+    return render_template(
+        "index.html",
+        balance=balance,
+        message=message,
+        tx_log=tx_log
+    )
 
+# -------------------------------
+# RUN APP
+# -------------------------------
 if __name__ == "__main__":
     app.run(debug=True)
